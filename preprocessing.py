@@ -1,14 +1,15 @@
 from __future__ import absolute_import, division, print_function
 import argparse
+import json
 import logging
 import os
 import random
+import re
 import numpy as np
 import torch
 from transformers import (RobertaConfig, RobertaModel, RobertaTokenizer)
 from tqdm import tqdm
 import pandas as pd
-from ParseTOASTPath import ParseToASTPath
 from parser.DFG import DFG_java
 import pickle
 from parser.utils import (remove_comments_and_docstrings,
@@ -33,6 +34,12 @@ for lang in dfg_function:
     parser = [parser, dfg_function[lang]]
     parsers[lang] = parser
 
+SIMPLE_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|==|!=|<=|>=|->|&&|\|\||[{}()\[\];,\.]|[^\s]")
+
+
+def simple_tokenize(code):
+    return SIMPLE_TOKEN_RE.findall(code)
+
 
 def extract_dataflow(code, parser, lang):
     # remove comments
@@ -40,7 +47,9 @@ def extract_dataflow(code, parser, lang):
         code = remove_comments_and_docstrings(code, lang)
     except:
         pass
-        # obtain dataflow
+    if parser is None:
+        return simple_tokenize(code), []
+    # obtain dataflow
     if lang == "php":
         code = "<?php" + code + "?>"
     try:
@@ -69,6 +78,7 @@ def extract_dataflow(code, parser, lang):
                 new_DFG.append(d)
         dfg = new_DFG
     except:
+        code_tokens = simple_tokenize(code)
         dfg = []
     return code_tokens, dfg
 
@@ -174,13 +184,38 @@ def read_examples(args):
     return examples
 
 
+def read_jsonl_examples(path, code_keys=("func", "code"), label_key="target", has_label=True):
+    examples = []
+    with open(path, "r", encoding="utf-8") as handle:
+        for idx, line in enumerate(handle):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            source = None
+            for key in code_keys:
+                if key in record:
+                    source = record[key]
+                    break
+            if source is None:
+                raise ValueError(f"Missing code field in jsonl line {idx + 1}: {code_keys}")
+            label = 0
+            if has_label and label_key in record:
+                label = int(record[label_key])
+            examples.append(Example(label=label, source=source, idx=idx))
+    return examples
+
+
+def build_subtrees_from_tokens(code_tokens):
+    return [[ [0] for _ in code_tokens ]]
+
+
 def convert_examples_to_features(examples, tokenizer, args):
     features = []
-    parser = parsers['java']
+    parser = parsers.get(args.language)
     for example_index, example in tqdm(enumerate(examples), total=len(examples)):
-        code_tokens, dfg = extract_dataflow(example.source, parser, 'java')
+        code_tokens, dfg = extract_dataflow(example.source, parser, args.language)
         subtrees_tokens = []
-        subtrees = ParseToASTPath(example.source)
+        subtrees = build_subtrees_from_tokens(code_tokens)
         code_tokens = [tokenizer.tokenize('@ ' + x)[1:] if idx != 0 else tokenizer.tokenize(x) for idx, x in
                        enumerate(code_tokens)]
 
@@ -316,9 +351,18 @@ def convert_examples_to_features(examples, tokenizer, args):
 
 
 def extract_data(tokenizer, args):
-    train_examples = read_examples(args)
+    if args.input_jsonl:
+        train_examples = read_jsonl_examples(
+            args.input_jsonl,
+            code_keys=tuple(args.jsonl_code_keys.split(",")),
+            label_key=args.jsonl_label_key,
+            has_label=not args.jsonl_unlabeled,
+        )
+    else:
+        train_examples = read_examples(args)
     train_features = convert_examples_to_features(train_examples, tokenizer, args)
-    with open("dataset/PROMISE/" + args.project_name + ".pkl", 'wb') as f:
+    output_path = args.output_pkl or ("dataset/PROMISE/" + args.project_name + ".pkl")
+    with open(output_path, 'wb') as f:
         pickle.dump(train_features, f)
 
 
@@ -337,15 +381,27 @@ def processing(project_name):
                         help="Pretrained config name or path if not the same as model_name")
     parser.add_argument("--tokenizer_name", default="graphcodebert-base", type=str,
                         help="Pretrained tokenizer name or path if not the same as model_name")
-    parser.add_argument("--code_length", default=None, type=int,
+    parser.add_argument("--code_length", default=128, type=int,
                         help="Optional Code input sequence length after tokenization.")
-    parser.add_argument("--data_flow_length", default=None, type=int,
+    parser.add_argument("--data_flow_length", default=128, type=int,
                         help="Optional Data Flow input sequence length after tokenization.")
     parser.add_argument("--code_snippets", default=6, type=int,
                         help="The maximum length of BERT will limit the length of code that can be processed, and here "
                              "we recommend dividing long code into code snippets of a processable length.")
     parser.add_argument('--seed', type=int, default=42,
                         help="random seed for initialization")
+    parser.add_argument("--language", default="java", type=str,
+                        help="Language for parsing/tokenization.")
+    parser.add_argument("--input_jsonl", default=None, type=str,
+                        help="Optional JSONL input file with function-level code.")
+    parser.add_argument("--output_pkl", default=None, type=str,
+                        help="Optional output path for the serialized features.")
+    parser.add_argument("--jsonl_code_keys", default="func,code", type=str,
+                        help="Comma-separated JSONL code keys to check.")
+    parser.add_argument("--jsonl_label_key", default="target", type=str,
+                        help="JSONL label key.")
+    parser.add_argument("--jsonl_unlabeled", action="store_true",
+                        help="Treat JSONL input as unlabeled data.")
 
     args = parser.parse_args()
 
@@ -359,7 +415,54 @@ def processing(project_name):
 
 
 if __name__ == "__main__":
-    projects = ['ant-1.7', 'forrest-0.8', 'camel-1.6', 'ivy-2.0', 'jEdit-4.2', 'log4j-1.2', 'lucene-2.4', 'poi-3.0',
-               'synapse-1.2', 'velocity-1.6.1', 'xalan-2.7', 'xerces-1.4.4']
-    for project in projects:
-        processing(project)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--project_name", default=None, type=str,
+                        help="PROMISE project name when using CSV-based data.")
+    parser.add_argument("--input_jsonl", default=None, type=str,
+                        help="Optional JSONL input file with function-level code.")
+    parser.add_argument("--output_pkl", default=None, type=str,
+                        help="Optional output path for the serialized features.")
+    parser.add_argument("--jsonl_code_keys", default="func,code", type=str,
+                        help="Comma-separated JSONL code keys to check.")
+    parser.add_argument("--jsonl_label_key", default="target", type=str,
+                        help="JSONL label key.")
+    parser.add_argument("--jsonl_unlabeled", action="store_true",
+                        help="Treat JSONL input as unlabeled data.")
+    parser.add_argument("--language", default="java", type=str,
+                        help="Language for parsing/tokenization.")
+    parser.add_argument("--model_type", default="roberta", type=str,
+                        help="Model type: e.g. roberta")
+    parser.add_argument("--config_name", default="graphcodebert-base", type=str,
+                        help="Pretrained config name or path if not the same as model_name")
+    parser.add_argument("--tokenizer_name", default="graphcodebert-base", type=str,
+                        help="Pretrained tokenizer name or path if not the same as model_name")
+    parser.add_argument("--code_length", default=128, type=int,
+                        help="Optional Code input sequence length after tokenization.")
+    parser.add_argument("--data_flow_length", default=128, type=int,
+                        help="Optional Data Flow input sequence length after tokenization.")
+    parser.add_argument("--code_snippets", default=6, type=int,
+                        help="The maximum length of BERT will limit the length of code that can be processed, and here "
+                             "we recommend dividing long code into code snippets of a processable length.")
+    parser.add_argument('--seed', type=int, default=42,
+                        help="random seed for initialization")
+    args = parser.parse_args()
+
+    set_seed(args)
+    config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+
+    config = config_class.from_pretrained(args.config_name)
+    tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name, maxlength=512)
+
+    if args.input_jsonl:
+        extract_data(tokenizer, args)
+    else:
+        projects = args.project_name or ['ant-1.7', 'forrest-0.8', 'camel-1.6', 'ivy-2.0', 'jEdit-4.2', 'log4j-1.2',
+                                         'lucene-2.4', 'poi-3.0', 'synapse-1.2', 'velocity-1.6.1', 'xalan-2.7',
+                                         'xerces-1.4.4']
+        if isinstance(projects, str):
+            projects = [projects]
+        for project in projects:
+            args.project_name = project
+            args.input_jsonl = None
+            args.output_pkl = None
+            extract_data(tokenizer, args)

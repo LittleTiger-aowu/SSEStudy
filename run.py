@@ -24,6 +24,7 @@ from imblearn.over_sampling import RandomOverSampler
 from model import Model
 import MMD as MMD
 logger = logging.getLogger(__name__)
+from preprocessing import convert_examples_to_features, read_jsonl_examples
 from parser.DFG import DFG_python, DFG_java, DFG_ruby, DFG_go, DFG_php, DFG_javascript
 
 from parser.utils import (remove_comments_and_docstrings,
@@ -91,7 +92,25 @@ def load_dataset(project_name, args):
     return source_ids, position_idx, attn_mask, label, idx, subtrees
 
 
-def train(args, train_dataset, train_AST, test_dataset, test_AST, model):
+def load_jsonl_dataset(path, tokenizer, args, has_label=True):
+    examples = read_jsonl_examples(
+        path,
+        code_keys=tuple(args.jsonl_code_keys.split(",")),
+        label_key=args.jsonl_label_key,
+        has_label=has_label,
+    )
+    features = convert_examples_to_features(examples, tokenizer, args)
+    source_ids = torch.tensor([f.source_ids for f in features])
+    position_idx = torch.tensor([f.position_idx for f in features])
+    attn_mask = [f.attn_mask.unsqueeze(0) for f in features]
+    attn_mask = torch.cat(attn_mask, dim=0)
+    label = torch.tensor([f.label for f in features])
+    idx = torch.tensor([f.idx for f in features])
+    subtrees = [f.subtrees for f in features]
+    return source_ids, position_idx, attn_mask, label, idx, subtrees
+
+
+def train(args, train_dataset, train_AST, test_dataset, test_AST, model, valid_src_dataset=None, valid_src_ast=None):
     train_sampler = RandomSampler(train_dataset)
     train_dataloader = DataLoader(train_dataset, sampler=train_sampler, batch_size=args.train_batch_size, num_workers=1,
                                   drop_last=True, pin_memory=True)
@@ -177,6 +196,8 @@ def train(args, train_dataset, train_AST, test_dataset, test_AST, model):
         if EarlyStopping:
             torch.cuda.empty_cache()
             break
+        if valid_src_dataset is not None and valid_src_ast is not None:
+            evaluate(args, valid_src_dataset, valid_src_ast, model, prefix="valid_src")
     checkpoint_prefix = 'checkpoint-best-f1'
     output_dir = os.path.join(args.output_dir, '{}'.format(checkpoint_prefix))
     if not os.path.exists(output_dir):
@@ -253,16 +274,65 @@ def test(args, test_dataset, target_subtrees, model):
     return result
 
 
-def main(source_project, target_project):
+def evaluate(args, eval_dataset, eval_subtrees, model, prefix="eval"):
+    eval_sampler = RandomSampler(eval_dataset)
+    eval_dataloader = DataLoader(eval_dataset, sampler=eval_sampler, batch_size=args.test_batch_size, num_workers=1,
+                                 pin_memory=True)
+    model.eval()
+    logits = []
+    y_trues = []
+    for batch in eval_dataloader:
+        (target_ids, target_position_idx, target_attn_mask, target_label, target_idx) = [x.to(args.device) for x in batch]
+        with torch.no_grad():
+            _, logit = model(target_ids, target_position_idx, target_attn_mask, target_label, target_idx, eval_subtrees)
+            logits.append(logit.cpu().numpy())
+            y_trues.append(target_label.cpu().numpy())
+    logits = np.concatenate(logits, 0)
+    y_trues = np.concatenate(y_trues, 0)
+    best_threshold = 0.5
+    y_preds = logits[:] > best_threshold
+
+    from sklearn.metrics import recall_score
+    recall = recall_score(y_trues, y_preds)
+    from sklearn.metrics import precision_score
+    precision = precision_score(y_trues, y_preds)
+    from sklearn.metrics import f1_score
+    f1 = f1_score(y_trues, y_preds)
+    from sklearn.metrics import accuracy_score
+    acc = accuracy_score(y_trues, y_preds)
+    from sklearn.metrics import roc_auc_score
+    auc = roc_auc_score(y_trues, logits)
+    from sklearn.metrics import matthews_corrcoef
+    mcc = matthews_corrcoef(y_trues, y_preds)
+    logger.info("***** %s results *****", prefix)
+    logger.info("  f1 = %s", str(round(float(f1), 4)))
+    logger.info("  acc = %s", str(round(float(acc), 4)))
+    logger.info("  auc = %s", str(round(float(auc), 4)))
+    logger.info("  mcc = %s", str(round(float(mcc), 4)))
+    logger.info("  recall = %s", str(round(float(recall), 4)))
+    logger.info("  precision = %s", str(round(float(precision), 4)))
+    model.train()
+    return {
+        "eval_f1": float(f1),
+        "eval_acc": float(acc),
+        "eval_auc": float(auc),
+        "eval_mcc": float(mcc),
+        "eval_recall": float(recall),
+        "eval_precision": float(precision),
+        "eval_threshold": best_threshold,
+    }
+
+
+def build_arg_parser():
     parser = argparse.ArgumentParser()
     ## Required parameters
-    parser.add_argument("--train_data_file", default=source_project, type=str,
+    parser.add_argument("--train_data_file", default=None, type=str,
                         help="The input training data file (a text file).")
-    parser.add_argument("--test_data_file", default=target_project, type=str,
+    parser.add_argument("--test_data_file", default=None, type=str,
                         help="An optional input evaluation data file to evaluate the perplexity on (a text file).")
     parser.add_argument("--file_dir", default="dataset/PROMISE", type=str,
                         help="The output directory where the model predictions and checkpoints will be written.")
-    parser.add_argument("--output_dir", default=None, type=str,
+    parser.add_argument("--output_dir", default="outputs", type=str,
                         help="The output directory where the model predictions and checkpoints will be written.")
     ## Other parameters
     parser.add_argument("--model_name_or_path", default='graphcodebert-base', type=str,
@@ -273,9 +343,9 @@ def main(source_project, target_project):
     parser.add_argument("--tokenizer_name", default=None, type=str,
                         help="Optional pretrained tokenizer name or path if not the same as model_name_or_path")
 
-    parser.add_argument("--code_length", default=None, type=int,
+    parser.add_argument("--code_length", default=128, type=int,
                         help="Optional Code input sequence length after tokenization.")
-    parser.add_argument("--data_flow_length", default=None, type=int,
+    parser.add_argument("--data_flow_length", default=128, type=int,
                         help="Optional Data Flow input sequence length after tokenization.")
     parser.add_argument("--code_snippets", default=6, type=int,
                         help="The maximum length of BERT will limit the length of code that can be processed, and here "
@@ -284,32 +354,48 @@ def main(source_project, target_project):
                         help="Whether to run training.")
     parser.add_argument("--do_test", default=None, action='store_true',
                         help="Whether to run eval on the dev set.")
-    parser.add_argument("--train_batch_size", default=None, type=int,
+    parser.add_argument("--train_batch_size", default=8, type=int,
                         help="Batch size per GPU/CPU for training.")
-    parser.add_argument("--test_batch_size", default=None, type=int,
+    parser.add_argument("--test_batch_size", default=8, type=int,
                         help="Batch size per GPU/CPU for evaluation.")
-    parser.add_argument('--gradient_accumulation_steps', type=int, default=None,
+    parser.add_argument('--gradient_accumulation_steps', type=int, default=1,
                         help="Number of updates steps to accumulate before performing a backward/update pass.")
-    parser.add_argument("--learning_rate", default=None, type=float,
+    parser.add_argument("--learning_rate", default=5e-5, type=float,
                         help="The initial learning rate for Adam.")
-    parser.add_argument("--weight_decay", default=None, type=float,
+    parser.add_argument("--weight_decay", default=0.0, type=float,
                         help="Weight deay if we apply some.")
-    parser.add_argument("--adam_epsilon", default=None, type=float,
+    parser.add_argument("--adam_epsilon", default=1e-8, type=float,
                         help="Epsilon for Adam optimizer.")
-    parser.add_argument("--max_grad_norm", default=None, type=float,
+    parser.add_argument("--max_grad_norm", default=1.0, type=float,
                         help="Max gradient norm.")
     parser.add_argument("--max_steps", default=None, type=int,
                         help="If > 0: set total number of training steps to perform. Override num_train_epochs.")
     parser.add_argument("--warmup_steps", default=None, type=int,
                         help="Linear warmup over warmup_steps.")
-    parser.add_argument("--EarlyStopping_Loss", default=None, type=float,
+    parser.add_argument("--EarlyStopping_Loss", default=0.0, type=float,
                         help="Considering setting an Earlystopping loss to avoid overfitting.")
-    parser.add_argument('--seed', type=int, default=None,
+    parser.add_argument('--seed', type=int, default=42,
                         help="random seed for initialization")
-    parser.add_argument('--epochs', type=int, default=None,
+    parser.add_argument('--epochs', type=int, default=5,
                         help="training epochs")
+    parser.add_argument("--train_jsonl", default=None, type=str,
+                        help="Source training JSONL file with labels.")
+    parser.add_argument("--valid_src_jsonl", default=None, type=str,
+                        help="Source validation JSONL file with labels.")
+    parser.add_argument("--target_unlabeled_jsonl", default=None, type=str,
+                        help="Target unlabeled JSONL file for domain adaptation.")
+    parser.add_argument("--test_jsonl", default=None, type=str,
+                        help="Target test JSONL file with labels.")
+    parser.add_argument("--jsonl_code_keys", default="func,code", type=str,
+                        help="Comma-separated JSONL code keys to check.")
+    parser.add_argument("--jsonl_label_key", default="target", type=str,
+                        help="JSONL label key.")
+    parser.add_argument("--language", default="java", type=str,
+                        help="Language for parsing/tokenization.")
+    return parser
 
-    args = parser.parse_args()
+
+def main(args):
 
     # Setup CUDA, GPU
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")  #
@@ -321,6 +407,12 @@ def main(source_project, target_project):
     logging.basicConfig(format='%(asctime)s - %(levelname)s - %(name)s -   %(message)s', datefmt='%m/%d/%Y %H:%M:%S',
                         level=logging.INFO)
     logger.warning("device: %s, n_gpu: %s", device, args.n_gpu, )
+    if args.train_jsonl and not args.train_data_file:
+        args.train_data_file = os.path.splitext(os.path.basename(args.train_jsonl))[0]
+    if args.test_jsonl and not args.test_data_file:
+        args.test_data_file = os.path.splitext(os.path.basename(args.test_jsonl))[0]
+    if args.target_unlabeled_jsonl and not args.test_data_file:
+        args.test_data_file = os.path.splitext(os.path.basename(args.target_unlabeled_jsonl))[0]
 
     # Set seed
     set_seed(args)
@@ -331,8 +423,28 @@ def main(source_project, target_project):
     model = RobertaForSequenceClassification.from_pretrained(args.model_name_or_path, config=config)
     model = Model(model, config, tokenizer, args)
 
-    source_ids, source_position_idx, source_attn_mask, source_label, source_idx, source_subtrees = load_dataset(args.train_data_file, args)
-    target_ids, target_position_idx, target_attn_mask, target_label, target_idx, target_subtrees = load_dataset(args.test_data_file, args)
+    if args.train_jsonl:
+        source_ids, source_position_idx, source_attn_mask, source_label, source_idx, source_subtrees = load_jsonl_dataset(
+            args.train_jsonl, tokenizer, args, has_label=True)
+    else:
+        source_ids, source_position_idx, source_attn_mask, source_label, source_idx, source_subtrees = load_dataset(
+            args.train_data_file, args)
+
+    if args.target_unlabeled_jsonl:
+        target_ids, target_position_idx, target_attn_mask, target_label, target_idx, target_subtrees = load_jsonl_dataset(
+            args.target_unlabeled_jsonl, tokenizer, args, has_label=False)
+    else:
+        target_ids, target_position_idx, target_attn_mask, target_label, target_idx, target_subtrees = load_dataset(
+            args.test_data_file, args)
+
+    valid_src_dataset = None
+    valid_src_subtrees = None
+    if args.valid_src_jsonl:
+        valid_ids, valid_position_idx, valid_attn_mask, valid_label, valid_idx, valid_subtrees = load_jsonl_dataset(
+            args.valid_src_jsonl, tokenizer, args, has_label=True)
+        valid_src_dataset = torch.utils.data.TensorDataset(
+            valid_ids, valid_position_idx, valid_attn_mask, valid_label, valid_idx)
+        valid_src_subtrees = valid_subtrees
     randover = RandomOverSampler()
     sample, label = randover.fit_resample(X=source_idx.unsqueeze(1), y=source_label)
     temp = []
@@ -349,11 +461,24 @@ def main(source_project, target_project):
     train_dataset = torch.utils.data.TensorDataset(source_ids, source_position_idx, source_attn_mask, source_label, sample)
     test_dataset = torch.utils.data.TensorDataset(target_ids, target_position_idx, target_attn_mask, target_label, target_idx)
 
-    train(args, train_dataset, source_subtrees, test_dataset, target_subtrees, model)
+    train(args, train_dataset, source_subtrees, test_dataset, target_subtrees, model, valid_src_dataset, valid_src_subtrees)
+
+    if args.test_jsonl:
+        test_ids, test_position_idx, test_attn_mask, test_label, test_idx, test_subtrees = load_jsonl_dataset(
+            args.test_jsonl, tokenizer, args, has_label=True)
+        test_dataset = torch.utils.data.TensorDataset(
+            test_ids, test_position_idx, test_attn_mask, test_label, test_idx)
+        target_subtrees = test_subtrees
+
     result = test(args, test_dataset, target_subtrees, model)
     return result
 
 if __name__ == "__main__":
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    if args.train_jsonl:
+        main(args)
+        raise SystemExit(0)
     CPDP = [
         ['ant-1.7',
          ['camel-1.6', 'forrest-0.8', 'ivy-2.0', 'jEdit-4.2', 'log4j-1.2', 'lucene-2.4', 'poi-3.0', 'synapse-1.2',
@@ -407,7 +532,10 @@ if __name__ == "__main__":
     for projects in CPDP:
         source = projects[0]
         for target in projects[1]:
-            result = main(source_project=source, target_project=target)
+            args = parser.parse_args([])
+            args.train_data_file = source
+            args.test_data_file = target
+            result = main(args)
             result['train'] = source
             result['test'] = target
             df = pd.DataFrame(
